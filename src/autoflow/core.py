@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass, field
 from time import perf_counter, sleep
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Union
@@ -136,6 +138,20 @@ class Flow:
     ) -> "Flow":
         next_step = item if isinstance(item, Step) else step(name=name, retries=retries, delay=delay)(item)
         return Flow(self.name, [*self._steps, next_step])
+
+    def run_many(
+        self,
+        inputs: Iterable[Mapping[str, Any]],
+        *,
+        max_workers: Optional[int] = None,
+        executor: str = "thread",
+    ) -> List[FlowResult]:
+        """Run independent copies of input contexts, preserving input order."""
+        pools = {"thread": ThreadPoolExecutor, "process": ProcessPoolExecutor}
+        if executor not in pools:
+            raise ValueError("executor must be 'thread' or 'process'")
+        with pools[executor](max_workers=max_workers) as pool:
+            return list(pool.map(self.run, (deepcopy(item) for item in inputs)))
 
     def run(self, initial: Optional[Mapping[str, Any]] = None) -> FlowResult:
         if initial is not None and not isinstance(initial, Mapping):

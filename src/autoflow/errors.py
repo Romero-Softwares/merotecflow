@@ -23,3 +23,7 @@ class StepFailedError(AutoFlowError):
         self.original = original
         self.attempts = attempts
         self.events = events
+
+    def __reduce__(self):
+        # Restore attempts and the cyclic event history after construction.
+        return type(self), (self.step_name, self.original), self.__dict__

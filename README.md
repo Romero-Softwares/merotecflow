@@ -84,7 +84,7 @@ Saída esperada:
   temporárias derrubem o processo na primeira tentativa.
 - **Baixo acoplamento:** o fluxo usa um dicionário de contexto, sem exigir
   classes complexas ou infraestrutura externa.
-- **Zero dependências em runtime:** bom para ferramentas internas, scripts
+- **Zero dependências no núcleo:** bom para ferramentas internas, scripts
   portáveis e ambientes controlados.
 
 ## Tipos de projetos indicados
@@ -97,12 +97,108 @@ Saída esperada:
 - protótipos de agentes, ferramentas de IA e fluxos de decisão;
 - CLIs e scripts Python que precisam crescer com mais organização.
 
-## Quando não usar
+## Processamento paralelo
 
-`merotec-autoflow` não tenta substituir ferramentas completas como Airflow,
-Prefect, Celery, Dagster ou filas distribuídas. Para execução paralela,
-agendamento distribuído, dashboards completos, workers remotos ou processamento
-em larga escala, um orquestrador maior provavelmente será mais adequado.
+`run_many` executa o mesmo fluxo para entradas independentes. Cada execução
+recebe uma cópia profunda da entrada e mantém a sequência das etapas.
+Os resultados seguem a ordem das entradas. Uma falha propaga `StepFailedError`
+e as demais execuções já iniciadas podem concluir.
+
+```python
+from autoflow import Flow
+
+def calcular(ctx):
+    return {"dobro": ctx["n"] * 2}
+
+if __name__ == "__main__":
+    fluxo = Flow("calculo").add(calcular)
+    resultados = fluxo.run_many([{"n": 2}, {"n": 3}], max_workers=2)
+    print([r.get("dobro") for r in resultados])  # [4, 6]
+```
+
+O padrão usa threads para tarefas de entrada e saída. Proteja recursos
+compartilhados pelas funções. Para cálculo intensivo, use `executor="process"`
+em um script com a proteção `__main__` acima. Use funções importáveis no nível
+do módulo com `.add(funcao)`. Lambdas e funções substituídas por `@step` podem
+falhar na serialização. Entradas, saídas e exceções precisam aceitar pickle.
+
+## Cron e filas distribuídas
+
+Instale os extras desejados na raiz do projeto.
+
+```bash
+python -m pip install -e ".[cron,queue]"
+```
+
+Para cron local, basta o extra `cron`. O primeiro disparo ocorre no próximo
+horário correspondente à expressão de cinco campos em UTC.
+
+```python
+from autoflow import Flow
+from autoflow.scheduler import Scheduler
+
+agenda = Scheduler()
+agenda.add_flow("*/5 * * * *", Flow("aviso").add(lambda ctx: print("Ativo")))
+agenda.run_forever()
+```
+
+O loop bloqueia a thread atual e aceita um `threading.Event` para parada.
+O agendador executa callbacks em sequência, registra erros em log e agrupa
+atrasos em um disparo. A agenda fica em memória e não recupera horários
+perdidos durante reinícios. Use uma instância por agenda para evitar duplicatas.
+
+Para distribuir tarefas, salve o exemplo abaixo em `tarefas.py`. Configure
+`AUTOFLOW_BROKER` e `AUTOFLOW_BACKEND` em todos os hosts com URLs do Redis
+compartilhado. Para desenvolvimento com Redis local, use respectivamente
+`redis://localhost:6379/0` e `redis://localhost:6379/1`.
+
+```python
+import os
+from autoflow import Flow
+from autoflow.queue import FlowQueue
+
+fila = FlowQueue(os.environ["AUTOFLOW_BROKER"], os.environ["AUTOFLOW_BACKEND"])
+app = fila.app
+
+def calcular(ctx):
+    return {"dobro": ctx["n"] * 2}
+
+fila.register(Flow("calculo").add(calcular, retries=2), queue="calculos")
+
+if __name__ == "__main__":
+    from autoflow.scheduler import Scheduler
+
+    def enviar():
+        tarefa = fila.enqueue("calculo", {"n": 5})
+        print(tarefa.id, flush=True)
+
+    agenda = Scheduler()
+    agenda.add("envio", "*/5 * * * *", enviar)
+    agenda.run_forever()
+```
+
+Execute o worker em cada host com o mesmo código e o extra `queue`.
+Para Windows, prefira um worker Linux em WSL ou contêiner.
+
+```bash
+python -m celery -A tarefas:app worker -Q calculos --loglevel=INFO
+```
+
+Inicie a agenda com `python tarefas.py` em outro terminal. Para envio avulso
+e consulta, use o exemplo abaixo em um processo cliente.
+
+```python
+from tarefas import fila
+
+tarefa = fila.enqueue("calculo", {"n": 9}, countdown=2)
+print(fila.result(tarefa.id).state)
+print(tarefa.get(timeout=30))  # {'n': 9, 'dobro': 18}
+```
+
+`fila.cancel(id)` solicita a revogação de uma tarefa pendente. Uma tarefa
+em curso pode terminar. O worker devolve o contexto final em JSON e comunica
+falhas de etapa como `RuntimeError`. Mantenha dados e chaves compatíveis com
+JSON. A confirmação tardia permite reentregas, então use operações idempotentes.
 
 ## Recursos iniciais
 
@@ -114,4 +210,4 @@ em larga escala, um orquestrador maior provavelmente será mais adequado.
 - Eventos para observabilidade simples, incluindo falha do fluxo.
 - Resultado com helpers como `get`, `elapsed` e `events_named`.
 - Validações claras para nomes, contexto inicial, retries e delay.
-- Zero dependências externas em runtime.
+- Núcleo sem dependências externas e extras opcionais para cron e filas.
